@@ -16,6 +16,7 @@ Open `index.html` directly in a modern browser, or serve this folder with any st
 - Capture operational updates with lightweight local keyword suggestions for category, location and status. Suggestions are not AI-generated or verified.
 - Update logistics and safety statuses, and review sample compliance controls.
 - Export demo work items, controls, shipments, safety actions and summary data to CSV.
+- Derive sidebar counts, dashboard KPIs, compliance readiness and workspace-health signals from the live demo data instead of fixed sample numbers.
 - Persist demo changes in browser-local storage and reset to the sample dataset from Workspace Settings.
 - Responsive desktop and mobile layouts; no external UI libraries or analytics scripts are required by the app.
 
