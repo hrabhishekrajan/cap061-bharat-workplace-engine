@@ -1,0 +1,31 @@
+[Unit]
+Description=Bharat Workplace Engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bwe
+Group=bwe
+WorkingDirectory=/opt/bwe
+ExecStart=/usr/bin/node /opt/bwe/server/index.js
+Restart=on-failure
+RestartSec=5
+
+# Environment — edit /etc/bwe/bwe.env (KEY=VALUE lines, chmod 600)
+EnvironmentFile=/etc/bwe/bwe.env
+
+# Baseline env (can be overridden in bwe.env)
+Environment=BWE_HOST=0.0.0.0
+Environment=BWE_PORT=8787
+Environment=BWE_DATA_DIR=/var/lib/bwe
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/bwe
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

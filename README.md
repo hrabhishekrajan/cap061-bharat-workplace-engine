@@ -71,11 +71,23 @@ npm start
 - **Single sign-on** — generic OIDC authorization-code flow with state validation (`/api/auth/oauth/login` → callback); accounts are linked by verified email and the login gate shows a one-click button when configured.
 - **Exports** — approved KPIs CSV plus the in-app CSV exports for tasks, controls, shipments, safety actions and summary.
 
-## Docker
+## Deploy
+
+Full per-OS guide (Linux systemd, Docker/compose, Windows Task Scheduler and
+macOS launchd, TLS reverse proxy, backup/upgrade) lives in
+[deploy/README.md](deploy/README.md). Quickstarts:
 
 ```bash
-docker build -t bharat-workplace-engine .
-docker run -p 8080:8080 -v bwe-data:/data bharat-workplace-engine
+# Linux (systemd service)
+sudo bash deploy/linux/install.sh
+
+# Docker / compose
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+```bat
+:: Windows — double-click, serves http://127.0.0.1:8787
+deploy\windows\start-bwe.bat
 ```
 
 ## Included dashboard interactions
