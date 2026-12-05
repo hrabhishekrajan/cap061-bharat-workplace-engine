@@ -9,6 +9,7 @@ const ingest = require('./ingest');
 const engine = require('./kpi-engine');
 const connectors = require('./connectors');
 const agent = require('./agent');
+const autonomy = require('./autonomy');
 
 const ROOT = path.join(__dirname, '..');
 const MAX_BODY = 30 * 1024 * 1024;
@@ -260,6 +261,15 @@ async function handleApi(req, res, url, ctx) {
     return json(res, 200, { draft: d });
   }
 
+  if (p === '/api/autonomy' && method === 'GET') {
+    return json(res, 200, autonomy.status(cfg.autonomy, store.data.meta));
+  }
+
+  if (p === '/api/autonomy/run' && method === 'POST') {
+    const record = await autonomy.runCycle(store, cfg.autonomy);
+    return json(res, 200, record);
+  }
+
   if (p === '/api/connectors' && method === 'GET') {
     return json(res, 200, connectors.status(cfg.connectors));
   }
@@ -320,6 +330,7 @@ function createServer(cfg) {
   };
   server.stopConnectors = () => {
     if (server.connectorTimer) clearInterval(server.connectorTimer);
+    autonomy.stopLoop(cfg.autonomy);
   };
   server.store = store;
   return server;
@@ -335,7 +346,8 @@ function configFromEnv(env) {
     ollamaModel: env.OLLAMA_MODEL || 'llama3.2',
     connectorIntervalMs: Number(env.BWE_CONNECTOR_INTERVAL_MS || 60000),
     publicUrl: env.BWE_PUBLIC_URL || '',
-    connectors: connectors.configFromEnv(env)
+    connectors: connectors.configFromEnv(env),
+    autonomy: autonomy.configFromEnv(env)
   };
 }
 
@@ -348,7 +360,11 @@ if (require.main === module) {
     console.log(`Ollama: ${cfg.ollamaUrl ? cfg.ollamaUrl + ' (' + cfg.ollamaModel + ')' : 'not configured (heuristic extractor active)'}`);
     const cs = connectors.status(cfg.connectors);
     console.log(`Connectors — matrix: ${cs.matrix.configured ? 'on' : 'off'}, chatwoot: ${cs.chatwoot.configured ? 'on' : 'off'}`);
+    console.log(`Autonomy: ${cfg.autonomy.enabled ? 'on (every ' + Math.round(cfg.autonomy.intervalMs / 1000) + 's, approval-gated)' : 'off'}${cfg.autonomy.webhookUrl ? ' · webhook: ' + cfg.autonomy.webhookUrl : ''}`);
     server.startConnectors();
+    if (cfg.autonomy.enabled) {
+      autonomy.startLoop(server.store, cfg.autonomy);
+    }
   });
 }
 

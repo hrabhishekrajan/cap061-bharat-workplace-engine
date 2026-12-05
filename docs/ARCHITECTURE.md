@@ -38,6 +38,8 @@ them, and each draft records which engine produced it (`heuristic-v1` or `ollama
 | MCP server | `node server/mcp-server.js` | stdio JSON-RPC 2.0, protocol `2024-11-05`; tools: `get_overview`, `list_tasks`, `create_task`, `update_task_status`, `ingest_document`, `generate_kpi_drafts`, `list_drafts`, `approve_draft` |
 | Agent (A2A/ACP-style) | `GET /.well-known/agent.json`, `POST /api/agent` | JSON-RPC `tasks/send` with skills: overview, create task, draft KPIs, list drafts |
 | Export | `GET /api/export/kpis.csv` | Approved KPIs CSV |
+| ACP agent | `node server/acp-agent.js` | Agent Client Protocol v1 (Zed): `initialize`, `session/new`, `session/prompt`, streamed `session/update` chunks |
+| Autonomy | loop in `server/autonomy.js`; `GET /api/autonomy`, `POST /api/autonomy/run` | Periodic cycle: connector pulls, auto-drafting of undrafted sources, attention briefs (overdue tasks, pending reviews, delayed shipments). Approval-gated: autonomous output is drafts, feed entries and webhook events only. |
 
 ## Storage
 

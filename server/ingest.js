@@ -97,6 +97,16 @@ async function extractText({ filename, mime, base64, text }) {
     const result = await mammoth.extractRawText({ buffer: buf });
     return { text: result.value || '', bytes: buf.length };
   }
+  if (/^\.(png|jpe?g|webp|bmp)$/.test(ext) || /^image\//.test(String(mime || ''))) {
+    let tesseract;
+    try {
+      tesseract = require('tesseract.js');
+    } catch (e) {
+      throw new Error('Image OCR needs the bundled dependency. Run: npm install');
+    }
+    const { data } = await tesseract.recognize(buf, 'eng');
+    return { text: data.text || '', bytes: buf.length, ocr: true };
+  }
   if (/^\.(md|markdown|txt|log|csv|json|html?)$/.test(ext) || !ext) {
     return { text: buf.toString('utf8'), bytes: buf.length };
   }

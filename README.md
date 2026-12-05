@@ -1,6 +1,6 @@
 # Bharat Workplace Engine — CAP-061
 
-A bundled, self-hostable operations workspace: dashboard, real Node.js backend with authentication, source ingestion (PDF, Word, markdown notes from Obsidian/Joplin/Logseq/MarkText, CSV, WhatsApp chat exports), a chat-to-KPI drafting engine (local Ollama model or built-in heuristic extractor, always human-reviewed), Matrix + Chatwoot connectors, an MCP server, and an A2A/ACP-style agent endpoint.
+A bundled, self-hostable, autonomously operating operations workspace: dashboard, real Node.js backend with authentication, source ingestion (PDF, Word, images via OCR, markdown notes from Obsidian/Joplin/Logseq/MarkText, CSV, WhatsApp chat exports), a chat-to-KPI drafting engine (local Ollama model or built-in heuristic extractor, always human-reviewed), Matrix + Chatwoot connectors, an approval-gated autonomy loop with n8n-compatible webhooks, an MCP server, and agents over both the Agent Client Protocol (ACP, used by editors like Zed) and an A2A-style JSON-RPC endpoint. Built on FOSS — see [docs/OPEN-SOURCE-NOTICES.md](docs/OPEN-SOURCE-NOTICES.md).
 
 > **Prototype status:** Production-grade features (TLS, rate limiting, audit-grade retention, RBAC granularity) are still on the roadmap — see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#security-posture-prototype). Do not enter real employee, incident, health or confidential business data until a threat model and privacy design have been reviewed.
 
@@ -14,7 +14,7 @@ npm test             # 11 node:test suites: engine, API flow, MCP handshake
 
 Open the app, create the first account (it becomes the workspace admin), then use the **KPI Engine** module:
 
-1. **Dump sources** — drag in files (`.md` from Obsidian/Joplin/Logseq/MarkText, `.pdf`, `.docx`, `.csv`, WhatsApp `.txt` chat exports) or paste a job description / KPI points / chat text.
+1. **Dump sources** — drag in files (`.md` from Obsidian/Joplin/Logseq/MarkText, `.pdf`, `.docx`, `.csv`, WhatsApp `.txt` chat exports, images via OCR) or paste a job description / KPI points / chat text.
 2. **Draft KPIs** — the engine proposes KPIs per source. With `OLLAMA_URL` set it uses your local model; otherwise a deterministic heuristic extractor runs. Every draft records which engine produced it.
 3. **Review** — approve drafts to publish tracked KPIs (CSV export included) or reject them. Nothing is auto-published.
 
@@ -31,6 +31,9 @@ The dashboard still works standalone: opening `index.html` directly runs the ori
 | `MATRIX_HOMESERVER` / `MATRIX_ACCESS_TOKEN` / `MATRIX_ROOM_ID` | unset | Matrix `/sync` polling → chat documents + activity feed |
 | `CHATWOOT_BASE_URL` / `CHATWOOT_API_TOKEN` / `CHATWOOT_ACCOUNT_ID` | unset | Chatwoot conversation pull |
 | `BWE_CONNECTOR_INTERVAL_MS` | `60000` | Connector poll interval |
+| `BWE_AUTONOMY` | `on` | Autonomous loop (connector pulls, auto-drafting, attention scans) — publishing stays human-approved |
+| `BWE_AUTONOMY_INTERVAL_MS` | `900000` | Autonomy cycle interval (default 15 min) |
+| `BWE_WEBHOOK_URL` | unset | n8n-compatible event webhook: `drafts.auto_generated`, `attention.scan` |
 
 Example with everything enabled:
 
@@ -52,7 +55,9 @@ npm start
   ```
 
   Tools: `get_overview`, `list_tasks`, `create_task`, `update_task_status`, `ingest_document`, `generate_kpi_drafts`, `list_drafts`, `approve_draft`.
-- **Agent endpoint (A2A/ACP-style)** — `GET /.well-known/agent.json` publishes an agent card; `POST /api/agent` accepts JSON-RPC `tasks/send` with skills: workspace overview, create task, draft KPIs from text, list drafts.
+- **Agent Client Protocol (ACP) agent** — `node server/acp-agent.js` speaks ACP v1 over stdio (`initialize`, `session/new`, `session/prompt` with streamed updates), so ACP clients such as Zed can drive the engine from an editor.
+- **Agent endpoint (A2A-style)** — `GET /.well-known/agent.json` publishes an agent card; `POST /api/agent` accepts JSON-RPC `tasks/send` with skills: workspace overview, create task, draft KPIs from text, list drafts.
+- **Autonomous operation** — a background loop (`BWE_AUTONOMY`, on by default) runs connector pulls, auto-generates KPI drafts for new sources, and posts attention briefs (overdue tasks, drafts awaiting review, delayed shipments). Nod-style consent: autonomous output is limited to drafts, feed entries and webhook events — KPI publishing always requires human approval. `GET /api/autonomy` shows loop state; `POST /api/autonomy/run` triggers a cycle.
 - **Exports** — approved KPIs CSV plus the in-app CSV exports for tasks, controls, shipments, safety actions and summary.
 
 ## Docker
