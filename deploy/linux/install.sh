@@ -56,6 +56,10 @@ if [ ! -f "$CONF_DIR/bwe.env" ]; then
 # Bharat Workplace Engine configuration (KEY=VALUE, one per line)
 # BWE_PORT=8787
 # BWE_ALLOW_REGISTRATION=false   # set after creating the first admin account
+# BWE_RATE_MAX=300               # API requests per IP per minute
+# BWE_RATE_MAX_AUTH=10           # login/register/OAuth-callback per IP per minute
+# BWE_BACKUP_INTERVAL_MS=21600000 # store backup every 6 h (0 disables)
+# BWE_BACKUP_KEEP=10             # rotating backups kept in /var/lib/bwe/backups
 # OLLAMA_URL=http://127.0.0.1:11434
 # OLLAMA_MODEL=llama3.2
 # LLM_BASE_URL=http://127.0.0.1:4000/v1

@@ -41,6 +41,10 @@ The dashboard still works standalone: opening `index.html` directly runs the ori
 | `BWE_AUTONOMY` | `on` | Autonomous loop (connector pulls, auto-drafting, attention scans) — publishing stays human-approved |
 | `BWE_AUTONOMY_INTERVAL_MS` | `900000` | Autonomy cycle interval (default 15 min) |
 | `BWE_WEBHOOK_URL` | unset | n8n-compatible event webhook: `drafts.auto_generated`, `attention.scan` |
+| `BWE_RATE_MAX` / `BWE_RATE_MAX_AUTH` | `300` / `10` | Rate limits per IP per minute (API / auth+register+OAuth callback) |
+| `BWE_RATE_WINDOW_MS` | `60000` | Rate-limit window |
+| `BWE_BACKUP_INTERVAL_MS` | `21600000` | Automatic store backup interval (6 h); `0` disables |
+| `BWE_BACKUP_KEEP` | `10` | Rotating backups kept in `<data dir>/backups/` |
 
 Example with everything enabled:
 
@@ -70,6 +74,7 @@ npm start
 - **URL ingestion** — `POST /api/ingest/url` pulls any http(s) page, JSON API (e.g. Reddit `.json`) or presigned S3 object into the engine; private/internal addresses are refused.
 - **Single sign-on** — generic OIDC authorization-code flow with state validation (`/api/auth/oauth/login` → callback); accounts are linked by verified email and the login gate shows a one-click button when configured.
 - **Exports** — approved KPIs CSV plus the in-app CSV exports for tasks, controls, shipments, safety actions and summary.
+- **Hardening** — per-IP rate limiting (tighter on auth/register), same-origin CSRF guard, append-only audit log (`store.data.audit`, capped at 1000 events: logins, ingests, draft decisions, memory edits, resets) and automatic rotating backups of the store to `<data dir>/backups/`.
 
 ## Deploy
 
@@ -100,7 +105,7 @@ deploy\windows\start-bwe.bat
 
 ## Important limitations and next steps
 
-This prototype implements its own sessions and store instead of integrating an identity provider; Matrix/Chatwoot connectors are read-only polling (no federation, no appservice); KPI drafting is assistive — automated message-derived KPIs must never be the sole basis for individual performance decisions; there is no encryption at rest, audit-grade retention or validated DPDP/POSH compliance. A production deployment needs a reviewed threat model, secure identity (SSO/2FA), TLS, rate limiting, backup/retention controls and jurisdiction-specific legal review.
+This prototype implements its own sessions and store instead of integrating an identity provider; Matrix/Chatwoot connectors are read-only polling (no federation, no appservice); KPI drafting is assistive — automated message-derived KPIs must never be the sole basis for individual performance decisions; there is no encryption at rest, audit-grade retention or validated DPDP/POSH compliance. Rate limiting, audit logging, CSRF (same-origin) and automated backups are built in; a production deployment still needs a reviewed threat model, secure identity (SSO/2FA), TLS termination and jurisdiction-specific legal review.
 
 ## Project
 

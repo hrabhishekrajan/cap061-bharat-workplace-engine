@@ -12,6 +12,7 @@ const agent = require('./agent');
 const autonomy = require('./autonomy');
 const memory = require('./memory');
 const guardrails = require('./guardrails');
+const hardening = require('./hardening');
 
 const ROOT = path.join(__dirname, '..');
 const MAX_BODY = 30 * 1024 * 1024;
@@ -142,6 +143,7 @@ async function handleApi(req, res, url, ctx) {
       createdAt: new Date().toISOString()
     };
     store.data.users.push(newUser);
+    hardening.audit(store, 'user.register', { email }, email);
     const sessionToken = auth.createSession(store, newUser);
     return json(res, 201, { user: publicUser(newUser) }, { 'Set-Cookie': auth.sessionCookie(sessionToken) });
   }
@@ -151,8 +153,10 @@ async function handleApi(req, res, url, ctx) {
     const email = String(body.email || '').trim().toLowerCase();
     const u = store.data.users.find(x => x.email === email);
     if (!u || !auth.verifyPassword(String(body.password || ''), u.passwordHash)) {
+      hardening.audit(store, 'user.login_failed', { email }, email);
       return json(res, 401, { error: 'Invalid email or password' });
     }
+    hardening.audit(store, 'user.login', { email }, email);
     const sessionToken = auth.createSession(store, u);
     return json(res, 200, { user: publicUser(u) }, { 'Set-Cookie': auth.sessionCookie(sessionToken) });
   }
@@ -233,6 +237,7 @@ async function handleApi(req, res, url, ctx) {
 
   if (p === '/api/state/reset' && method === 'POST') {
     store.reset();
+    hardening.audit(store, 'state.reset', {}, user ? user.email : null);
     return json(res, 200, { ok: true });
   }
 
@@ -269,6 +274,7 @@ async function handleApi(req, res, url, ctx) {
         createdAt: new Date().toISOString()
       };
       store.data.documents.unshift(doc);
+      hardening.audit(store, 'document.ingest', { documentId: doc.id, name: doc.name, kind: doc.kind, size: doc.size, guardrail: scan.severity }, user.email);
       if (scan.severity !== 'clean') {
         store.data.updates.unshift({
           author: 'Guardrails', initials: 'GR',
@@ -304,6 +310,7 @@ async function handleApi(req, res, url, ctx) {
         createdAt: new Date().toISOString()
       };
       store.data.documents.unshift(doc);
+      hardening.audit(store, 'document.ingest_url', { documentId: doc.id, name: doc.name, url: fetched.finalUrl, guardrail: scan.severity }, user.email);
       store.save();
       return json(res, 201, { document: { id: doc.id, name: doc.name, kind: doc.kind, size: doc.size, guardrail: doc.guardrail, createdAt: doc.createdAt } });
     } catch (e) {
@@ -321,6 +328,7 @@ async function handleApi(req, res, url, ctx) {
     const body = await readJson(req);
     try {
       const { memory: item, confirmed } = memory.remember(store, { content: body.content, kind: body.kind, source: 'ui' });
+      hardening.audit(store, 'memory.' + (confirmed ? 'confirm' : 'add'), { memoryId: item.id, kind: item.kind }, user.email);
       return json(res, confirmed ? 200 : 201, { memory: item, confirmed });
     } catch (e) {
       return json(res, 400, { error: e.message });
@@ -330,6 +338,7 @@ async function handleApi(req, res, url, ctx) {
   const memMatch = method === 'DELETE' ? p.match(/^\/api\/memory\/([\w-]+)$/) : null;
   if (memMatch) {
     const ok = memory.forget(store, memMatch[1]);
+    if (ok) hardening.audit(store, 'memory.delete', { memoryId: memMatch[1] }, user.email);
     return ok ? json(res, 200, { ok: true }) : json(res, 404, { error: 'Memory not found' });
   }
 
@@ -378,6 +387,7 @@ async function handleApi(req, res, url, ctx) {
         });
       } catch (e) { /* memory capture is best-effort */ }
     }
+    hardening.audit(store, `draft.${m[2]}`, { draftId: d.id, name: d.name, docName: d.docName }, user.email);
     store.save();
     return json(res, 200, { draft: d });
   }
@@ -429,12 +439,15 @@ function createServer(cfg) {
   const store = new Store(cfg.dataDir);
   store.load();
   const ctx = { store, cfg };
+  const limiter = hardening.createRateLimiter(cfg.hardening || {});
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const pathname = decodeURIComponent(url.pathname);
     Promise.resolve().then(async () => {
       if (pathname.startsWith('/api/') || pathname === '/.well-known/agent.json') {
+        const limited = pathname.startsWith('/api/') ? limiter(req, pathname) : null;
+        if (limited) return json(res, 429, { error: 'Too many requests' }, { 'Retry-After': String(limited.retryAfter) });
         if ((req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE') && !auth.sameOrigin(req)) {
           return json(res, 403, { error: 'Cross-origin request rejected' });
         }
@@ -449,6 +462,7 @@ function createServer(cfg) {
   });
 
   server.connectorTimer = null;
+  server.backupTimer = hardening.startBackups(store, cfg.hardening || {});
   server.startConnectors = () => {
     const intervalMs = cfg.connectorIntervalMs || 60000;
     server.connectorTimer = setInterval(() => {
@@ -462,6 +476,7 @@ function createServer(cfg) {
   };
   server.stopConnectors = () => {
     if (server.connectorTimer) clearInterval(server.connectorTimer);
+    if (server.backupTimer) clearInterval(server.backupTimer);
     autonomy.stopLoop(cfg.autonomy);
   };
   server.store = store;
@@ -486,7 +501,8 @@ function configFromEnv(env) {
     publicUrl: env.BWE_PUBLIC_URL || '',
     connectors: connectors.configFromEnv(env),
     oauth: auth.oauthConfigFromEnv(env),
-    autonomy: autonomy.configFromEnv(env)
+    autonomy: autonomy.configFromEnv(env),
+    hardening: hardening.configFromEnv(env)
   };
 }
 
@@ -503,6 +519,8 @@ if (require.main === module) {
     const cs = connectors.status(cfg.connectors);
     console.log(`Connectors — matrix: ${cs.matrix.configured ? 'on' : 'off'}, chatwoot: ${cs.chatwoot.configured ? 'on' : 'off'}, mattermost: ${cs.mattermost.configured ? 'on' : 'off'}, silverbullet: ${cs.silverbullet.configured ? 'on' : 'off'}, rss: ${cs.rss.configured ? cs.rss.feeds + ' feeds' : 'off'}`);
     console.log(`Autonomy: ${cfg.autonomy.enabled ? 'on (every ' + Math.round(cfg.autonomy.intervalMs / 1000) + 's, approval-gated)' : 'off'}${cfg.autonomy.webhookUrl ? ' · webhook: ' + cfg.autonomy.webhookUrl : ''}`);
+    const h = cfg.hardening;
+    console.log(`Hardening: rate limit ${h.rateMax}/min api, ${h.rateMaxAuth}/min auth · backups every ${Math.round(h.backupIntervalMs / 60000)}min (keep ${h.backupKeep})`);
     server.startConnectors();
     if (cfg.autonomy.enabled) {
       autonomy.startLoop(server.store, cfg.autonomy);

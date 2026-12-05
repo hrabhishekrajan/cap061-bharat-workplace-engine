@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const COLLECTIONS = ['users', 'sessions', 'documents', 'drafts', 'kpis', 'tasks', 'shipments', 'safety', 'compliance', 'guilds', 'updates'];
+const COLLECTIONS = ['users', 'sessions', 'documents', 'drafts', 'kpis', 'tasks', 'shipments', 'safety', 'compliance', 'guilds', 'updates', 'audit'];
 
 function seed() {
   return {
@@ -49,6 +49,7 @@ function seed() {
       { name: 'Supply Network Guild', members: 14, topic: 'Problem-solving · Logistics', color: 'var(--blue-soft)', icon: '▤' }
     ],
     connectorState: {},
+    audit: [],
     meta: { createdAt: new Date().toISOString(), version: 1 }
   };
 }

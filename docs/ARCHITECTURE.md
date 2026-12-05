@@ -99,5 +99,12 @@ All are optional and read-only (no writes leave the workspace):
   SameSite=Strict cookies, 7-day expiry, persisted server-side.
 - Mutating API requests require an authenticated session and a same-origin header.
 - Static serving is path-traversal guarded; bodies capped at 30 MB.
-- Still missing for production: rate limiting, TLS termination (put behind a reverse
-  proxy), audit logging, RBAC granularity, CSRF tokens, and data-retention controls.
+- Rate limiting (`server/hardening.js`): per-IP fixed-window buckets — 300/min for
+  general API, 10/min for login/register/OAuth callback (tuned via
+  `BWE_RATE_MAX`, `BWE_RATE_MAX_AUTH`, `BWE_RATE_WINDOW_MS`), 429 + `Retry-After`.
+- Audit log: append-only `store.data.audit` (capped 1000) records logins and
+  failures, registrations, ingests, draft approve/reject, memory edits, resets.
+- Backups: `runBackup` copies the store to `<data dir>/backups/` every
+  `BWE_BACKUP_INTERVAL_MS` (default 6 h), keeping `BWE_BACKUP_KEEP` (default 10).
+- Still missing for production: TLS termination (put behind a reverse proxy),
+  RBAC granularity, and data-retention controls.

@@ -235,14 +235,16 @@ README and the commented template at `/etc/bwe/bwe.env`). Core ones:
 
 ## Backup, restore, upgrade
 
-**Backup** — stop nothing; copy the state file:
+**Backup** — the engine auto-backs-up the store to `<data dir>/backups/` every
+6 hours (keeps 10; tune `BWE_BACKUP_INTERVAL_MS` / `BWE_BACKUP_KEEP`). To
+snapshot on demand, stop nothing and copy the state file:
 
 ```bash
 cp /var/lib/bwe/bwe-store.json /backup/bwe-store-$(date +%F).json
 ```
 
-or on Windows: copy `%ProgramData%\bwe\data\bwe-store.json`. Schedule it with
-cron / Task Scheduler. Restoring is copying the file back and restarting.
+or on Windows: copy `%ProgramData%\bwe\data\bwe-store.json`. Restoring is
+copying the file back and restarting.
 
 **Upgrade**:
 
@@ -267,9 +269,11 @@ The store format is append-tolerant; upgrades are restart-safe.
 
 ## Known deployment caveats
 
-Documented in `docs/ARCHITECTURE.md` (Security posture): no rate limiting, no
-CSRF tokens (session cookie is SameSite=Lax), single-file JSON store (fine for
-team scale), no built-in audit log or automated backup. For a raw public
-internet deployment, front it with a TLS proxy that also applies rate limiting
-(Caddy, nginx `limit_req`, or Cloudflare), keep registration disabled, and
-schedule backups.
+Documented in `docs/ARCHITECTURE.md` (Security posture): CSRF is guarded by
+same-origin checks, per-IP rate limiting is built in (300/min API, 10/min auth
+by default), an append-only audit log lives in the store, and the store is
+auto-backed up to `<data dir>/backups/` every 6 hours (10 kept; tunable via
+`BWE_RATE_*` / `BWE_BACKUP_*`). Remaining gaps: single-file JSON store (fine
+for team scale), no RBAC granularity, no encryption at rest. For a raw public
+internet deployment, front it with a TLS proxy, keep registration disabled,
+and verify the backups directory is included in your offsite backup.
