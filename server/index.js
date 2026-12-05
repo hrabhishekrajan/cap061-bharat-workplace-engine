@@ -1,0 +1,355 @@
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { URL } = require('url');
+const { Store } = require('./store');
+const auth = require('./auth');
+const ingest = require('./ingest');
+const engine = require('./kpi-engine');
+const connectors = require('./connectors');
+const agent = require('./agent');
+
+const ROOT = path.join(__dirname, '..');
+const MAX_BODY = 30 * 1024 * 1024;
+const STATIC_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.md': 'text/markdown; charset=utf-8'
+};
+
+function json(res, code, obj, extraHeaders) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, Object.assign({ 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }, extraHeaders || {}));
+  res.end(body);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', c => {
+      size += c.length;
+      if (size > MAX_BODY) {
+        reject(new Error('Body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readJson(req) {
+  const buf = await readBody(req);
+  if (!buf.length) return {};
+  return JSON.parse(buf.toString('utf8'));
+}
+
+function serveStatic(req, res, pathname) {
+  let rel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  const file = path.normalize(path.join(ROOT, rel));
+  if (!file.startsWith(ROOT)) {
+    res.writeHead(403);
+    res.end('Forbidden');
+    return;
+  }
+  fs.stat(file, (err, stat) => {
+    if (err || !stat.isFile()) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('Not found');
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': STATIC_TYPES[path.extname(file)] || 'application/octet-stream', 'Content-Length': stat.size });
+    fs.createReadStream(file).pipe(res);
+  });
+}
+
+function csvEscape(v) {
+  return '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
+}
+
+function toCsv(rows) {
+  return '\ufeff' + rows.map(r => r.map(csvEscape).join(',')).join('\n');
+}
+
+function ollamaCfg(cfg) {
+  return cfg.ollamaUrl ? { url: cfg.ollamaUrl, model: cfg.ollamaModel, timeoutMs: 60000 } : null;
+}
+
+function publicUser(u) {
+  return u ? { id: u.id, email: u.email, name: u.name, role: u.role } : null;
+}
+
+async function handleApi(req, res, url, ctx) {
+  const { store, cfg } = ctx;
+  const p = url.pathname;
+  const method = req.method;
+
+  if (p === '/.well-known/agent.json' && method === 'GET') {
+    return json(res, 200, agent.agentCard(cfg));
+  }
+
+  const { user, token } = auth.getUser(store, req);
+
+  if (p === '/api/agent' && method === 'POST') {
+    if (!user) return json(res, 401, { error: 'Sign in required' });
+    let rpc;
+    try {
+      rpc = await readJson(req);
+    } catch (e) {
+      return json(res, 400, { error: 'Invalid JSON' });
+    }
+    const out = await agent.handleAgentRpc(store, rpc, {
+      generateDrafts: engine.generateDrafts,
+      ollamaCfg: () => ollamaCfg(cfg)
+    });
+    if (out && out.result) store.save();
+    return json(res, 200, out);
+  }
+
+  if (p === '/api/auth/register' && method === 'POST') {
+    if (!cfg.allowRegistration) return json(res, 403, { error: 'Registration is disabled. Use an admin-created account.' });
+    const body = await readJson(req);
+    const email = String(body.email || '').trim().toLowerCase();
+    const password = String(body.password || '');
+    const name = String(body.name || '').trim() || email.split('@')[0];
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return json(res, 400, { error: 'Valid email required' });
+    if (password.length < 8) return json(res, 400, { error: 'Password must be at least 8 characters' });
+    if (store.data.users.some(u => u.email === email)) return json(res, 409, { error: 'Account already exists' });
+    const newUser = {
+      id: store.nextId('users'),
+      email,
+      name,
+      role: store.data.users.length === 0 ? 'admin' : 'member',
+      passwordHash: auth.hashPassword(password),
+      createdAt: new Date().toISOString()
+    };
+    store.data.users.push(newUser);
+    const sessionToken = auth.createSession(store, newUser);
+    return json(res, 201, { user: publicUser(newUser) }, { 'Set-Cookie': auth.sessionCookie(sessionToken) });
+  }
+
+  if (p === '/api/auth/login' && method === 'POST') {
+    const body = await readJson(req);
+    const email = String(body.email || '').trim().toLowerCase();
+    const u = store.data.users.find(x => x.email === email);
+    if (!u || !auth.verifyPassword(String(body.password || ''), u.passwordHash)) {
+      return json(res, 401, { error: 'Invalid email or password' });
+    }
+    const sessionToken = auth.createSession(store, u);
+    return json(res, 200, { user: publicUser(u) }, { 'Set-Cookie': auth.sessionCookie(sessionToken) });
+  }
+
+  if (p === '/api/auth/logout' && method === 'POST') {
+    auth.destroySession(store, token);
+    return json(res, 200, { ok: true }, { 'Set-Cookie': auth.clearCookie() });
+  }
+
+  if (p === '/api/me' && method === 'GET') {
+    if (!user) return json(res, 401, { error: 'Not signed in' });
+    return json(res, 200, { user: publicUser(user), server: { version: '1.0.0', connectors: connectors.status(cfg.connectors) } });
+  }
+
+  if (!user) return json(res, 401, { error: 'Sign in required' });
+
+  if (p === '/api/state' && method === 'GET') {
+    const d = store.data;
+    return json(res, 200, {
+      tasks: d.tasks, shipments: d.shipments, safety: d.safety,
+      compliance: d.compliance, guilds: d.guilds, updates: d.updates,
+      kpis: d.kpis, documents: d.documents.map(x => ({ ...x, textContent: undefined })), drafts: d.drafts
+    });
+  }
+
+  if (p === '/api/state' && method === 'PUT') {
+    const body = await readJson(req);
+    for (const key of ['tasks', 'shipments', 'safety', 'compliance', 'guilds', 'updates']) {
+      if (Array.isArray(body[key])) store.data[key] = body[key];
+    }
+    store.save();
+    return json(res, 200, { ok: true });
+  }
+
+  if (p === '/api/state/reset' && method === 'POST') {
+    store.reset();
+    return json(res, 200, { ok: true });
+  }
+
+  if (p === '/api/ingest' && method === 'POST') {
+    const body = await readJson(req);
+    const name = String(body.name || 'Untitled source').slice(0, 160);
+    try {
+      const { text, bytes } = await ingest.extractText({ filename: body.name, mime: body.mime, base64: body.base64, text: body.text });
+      const kind = ingest.normalizeKind(body.kind) || ingest.detectKind(name, text);
+      const doc = {
+        id: `doc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+        name,
+        kind,
+        source: body.source || 'upload',
+        mime: body.mime || null,
+        textContent: text,
+        size: bytes || Buffer.byteLength(text),
+        createdAt: new Date().toISOString()
+      };
+      store.data.documents.unshift(doc);
+      store.save();
+      return json(res, 201, { document: { id: doc.id, name: doc.name, kind: doc.kind, size: doc.size, createdAt: doc.createdAt } });
+    } catch (e) {
+      return json(res, 400, { error: e.message });
+    }
+  }
+
+  let m;
+
+  if ((m = p.match(/^\/api\/documents\/([\w-]+)\/drafts$/)) && method === 'POST') {
+    const doc = store.data.documents.find(d => d.id === m[1]);
+    if (!doc) return json(res, 404, { error: 'Document not found' });
+    const { drafts, engine: usedEngine } = await engine.generateDrafts(store, doc, ollamaCfg(cfg));
+    store.save();
+    return json(res, 201, { drafts, engine: usedEngine });
+  }
+
+  if ((m = p.match(/^\/api\/documents\/([\w-]+)$/)) && method === 'DELETE') {
+    const idx = store.data.documents.findIndex(d => d.id === m[1]);
+    if (idx < 0) return json(res, 404, { error: 'Document not found' });
+    store.data.documents.splice(idx, 1);
+    store.save();
+    return json(res, 200, { ok: true });
+  }
+
+  if ((m = p.match(/^\/api\/drafts\/([\w-]+)\/(approve|reject)$/)) && method === 'POST') {
+    const d = store.data.drafts.find(x => x.id === m[1]);
+    if (!d) return json(res, 404, { error: 'Draft not found' });
+    if (m[2] === 'approve') {
+      d.status = 'approved';
+      d.reviewedAt = new Date().toISOString();
+      store.data.kpis.unshift({
+        id: `kpi-${Date.now().toString(36)}`,
+        name: d.name,
+        description: d.description,
+        target: d.target,
+        unit: d.unit,
+        source: d.docName,
+        value: '',
+        approvedAt: d.reviewedAt
+      });
+    } else {
+      d.status = 'rejected';
+      d.reviewedAt = new Date().toISOString();
+    }
+    store.save();
+    return json(res, 200, { draft: d });
+  }
+
+  if ((m = p.match(/^\/api\/drafts\/([\w-]+)$/)) && method === 'PATCH') {
+    const d = store.data.drafts.find(x => x.id === m[1]);
+    if (!d) return json(res, 404, { error: 'Draft not found' });
+    const body = await readJson(req);
+    for (const key of ['name', 'description', 'target', 'unit']) {
+      if (typeof body[key] === 'string') d[key] = body[key].slice(0, 400);
+    }
+    store.save();
+    return json(res, 200, { draft: d });
+  }
+
+  if (p === '/api/connectors' && method === 'GET') {
+    return json(res, 200, connectors.status(cfg.connectors));
+  }
+
+  if (p === '/api/connectors/pull' && method === 'POST') {
+    const results = await connectors.pullAll(store, cfg.connectors);
+    return json(res, 200, results);
+  }
+
+  if (p === '/api/export/kpis.csv' && method === 'GET') {
+    const rows = [['KPI', 'Description', 'Target', 'Unit', 'Source', 'Approved at'],
+      ...store.data.kpis.map(k => [k.name, k.description, k.target, k.unit, k.source, k.approvedAt])];
+    res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="bharat-workplace-kpis.csv"' });
+    return res.end(toCsv(rows));
+  }
+
+  if (p === '/api/overview' && method === 'GET') {
+    return json(res, 200, { summary: engine.summarize(store), connectors: connectors.status(cfg.connectors), user: publicUser(user) });
+  }
+
+  return json(res, 404, { error: `No route: ${method} ${p}` });
+}
+
+function createServer(cfg) {
+  const store = new Store(cfg.dataDir);
+  store.load();
+  const ctx = { store, cfg };
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    const pathname = decodeURIComponent(url.pathname);
+    Promise.resolve().then(async () => {
+      if (pathname.startsWith('/api/') || pathname === '/.well-known/agent.json') {
+        if ((req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE') && !auth.sameOrigin(req)) {
+          return json(res, 403, { error: 'Cross-origin request rejected' });
+        }
+        await handleApi(req, res, url, ctx);
+      } else {
+        serveStatic(req, res, pathname);
+      }
+    }).catch(err => {
+      if (!res.headersSent) json(res, 500, { error: err.message || 'Server error' });
+      else res.end();
+    });
+  });
+
+  server.connectorTimer = null;
+  server.startConnectors = () => {
+    const intervalMs = cfg.connectorIntervalMs || 60000;
+    server.connectorTimer = setInterval(() => {
+      connectors.pullAll(store, cfg.connectors).then(r => {
+        for (const [k, v] of Object.entries(r)) {
+          if (v && v.error) console.error(`[connector:${k}] ${v.error}`);
+        }
+      }).catch(() => {});
+    }, intervalMs);
+    server.connectorTimer.unref();
+  };
+  server.stopConnectors = () => {
+    if (server.connectorTimer) clearInterval(server.connectorTimer);
+  };
+  server.store = store;
+  return server;
+}
+
+function configFromEnv(env) {
+  return {
+    port: Number(env.BWE_PORT || 8787),
+    host: env.BWE_HOST || '127.0.0.1',
+    dataDir: env.BWE_DATA_DIR || path.join(ROOT, 'data'),
+    allowRegistration: env.BWE_ALLOW_REGISTRATION !== 'false',
+    ollamaUrl: env.OLLAMA_URL || '',
+    ollamaModel: env.OLLAMA_MODEL || 'llama3.2',
+    connectorIntervalMs: Number(env.BWE_CONNECTOR_INTERVAL_MS || 60000),
+    publicUrl: env.BWE_PUBLIC_URL || '',
+    connectors: connectors.configFromEnv(env)
+  };
+}
+
+if (require.main === module) {
+  const cfg = configFromEnv(process.env);
+  const server = createServer(cfg);
+  server.listen(cfg.port, cfg.host, () => {
+    console.log(`Bharat Workplace Engine listening on http://${cfg.host}:${cfg.port}`);
+    console.log(`Data dir: ${cfg.dataDir}`);
+    console.log(`Ollama: ${cfg.ollamaUrl ? cfg.ollamaUrl + ' (' + cfg.ollamaModel + ')' : 'not configured (heuristic extractor active)'}`);
+    const cs = connectors.status(cfg.connectors);
+    console.log(`Connectors — matrix: ${cs.matrix.configured ? 'on' : 'off'}, chatwoot: ${cs.chatwoot.configured ? 'on' : 'off'}`);
+    server.startConnectors();
+  });
+}
+
+module.exports = { createServer, configFromEnv };

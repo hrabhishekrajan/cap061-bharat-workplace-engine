@@ -1,30 +1,78 @@
 # Bharat Workplace Engine — CAP-061
 
-A frontend MVP prototype for a sovereign enterprise operations workspace: operational work tracking, chat-to-KPI demo parsing, compliance controls, logistics shipments, safety actions, peer guilds and CSV reports.
+A bundled, self-hostable operations workspace: dashboard, real Node.js backend with authentication, source ingestion (PDF, Word, markdown notes from Obsidian/Joplin/Logseq/MarkText, CSV, WhatsApp chat exports), a chat-to-KPI drafting engine (local Ollama model or built-in heuristic extractor, always human-reviewed), Matrix + Chatwoot connectors, an MCP server, and an A2A/ACP-style agent endpoint.
 
-> **Prototype status:** This repository currently serves a static, browser-only MVP. The records are illustrative demo data, with user-entered changes stored in the browser's `localStorage`. This is not a production collaboration platform, legal/compliance system, emergency reporting channel, or AI-backed KPI engine.
+> **Prototype status:** Production-grade features (TLS, rate limiting, audit-grade retention, RBAC granularity) are still on the roadmap — see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#security-posture-prototype). Do not enter real employee, incident, health or confidential business data until a threat model and privacy design have been reviewed.
 
-## Run locally
+## Quickstart
 
-Open `index.html` directly in a modern browser, or serve this folder with any static web server. The app has no build step or runtime dependencies.
+```bash
+npm install
+npm start            # → http://127.0.0.1:8787
+npm test             # 11 node:test suites: engine, API flow, MCP handshake
+```
 
-## Included interactions
+Open the app, create the first account (it becomes the workspace admin), then use the **KPI Engine** module:
 
-- Navigate between Overview, Operations, Compliance, Logistics, Safety, Reports, Desi Baithak and Workspace Settings.
-- Search tasks, filter work items and change task statuses.
-- Add work items, controls, shipments, safety actions and demo guilds.
-- Capture operational updates with lightweight local keyword suggestions for category, location and status. Suggestions are not AI-generated or verified.
-- Update logistics and safety statuses, and review sample compliance controls.
-- Export demo work items, controls, shipments, safety actions and summary data to CSV.
-- Derive sidebar counts, dashboard KPIs, compliance readiness and workspace-health signals from the live demo data instead of fixed sample numbers.
-- Persist demo changes in browser-local storage and reset to the sample dataset from Workspace Settings.
-- Responsive desktop and mobile layouts; no external UI libraries or analytics scripts are required by the app.
+1. **Dump sources** — drag in files (`.md` from Obsidian/Joplin/Logseq/MarkText, `.pdf`, `.docx`, `.csv`, WhatsApp `.txt` chat exports) or paste a job description / KPI points / chat text.
+2. **Draft KPIs** — the engine proposes KPIs per source. With `OLLAMA_URL` set it uses your local model; otherwise a deterministic heuristic extractor runs. Every draft records which engine produced it.
+3. **Review** — approve drafts to publish tracked KPIs (CSV export included) or reject them. Nothing is auto-published.
+
+The dashboard still works standalone: opening `index.html` directly runs the original browser-only demo mode (localStorage, no server).
+
+## Configuration (environment)
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `BWE_PORT` / `BWE_HOST` | `8787` / `127.0.0.1` | HTTP bind |
+| `BWE_DATA_DIR` | `<repo>/data` | JSON store location |
+| `BWE_ALLOW_REGISTRATION` | `true` | Set `false` to disable sign-up |
+| `OLLAMA_URL` / `OLLAMA_MODEL` | unset / `llama3.2` | Local LLM drafting (e.g. `http://127.0.0.1:11434`); heuristic fallback otherwise |
+| `MATRIX_HOMESERVER` / `MATRIX_ACCESS_TOKEN` / `MATRIX_ROOM_ID` | unset | Matrix `/sync` polling → chat documents + activity feed |
+| `CHATWOOT_BASE_URL` / `CHATWOOT_API_TOKEN` / `CHATWOOT_ACCOUNT_ID` | unset | Chatwoot conversation pull |
+| `BWE_CONNECTOR_INTERVAL_MS` | `60000` | Connector poll interval |
+
+Example with everything enabled:
+
+```bash
+OLLAMA_URL=http://127.0.0.1:11434 OLLAMA_MODEL=llama3.2 \
+MATRIX_HOMESERVER=https://matrix.example.org MATRIX_ACCESS_TOKEN=… MATRIX_ROOM_ID='!room:example.org' \
+CHATWOOT_BASE_URL=https://app.chatwoot.com CHATWOOT_API_TOKEN=… CHATWOOT_ACCOUNT_ID=1 \
+npm start
+```
+
+## Bundled interfaces
+
+- **Web app** — the dashboard plus login gate and KPI Engine module, served at `/`.
+- **REST API** — auth, workspace state sync, ingestion, drafts, KPIs, exports (`/api/*`).
+- **MCP server** — `node server/mcp-server.js` (stdio, JSON-RPC 2.0, protocol `2024-11-05`). Register it in any MCP client:
+
+  ```json
+  { "mcpServers": { "bharat-workplace": { "command": "node", "args": ["/path/to/server/mcp-server.js"] } } }
+  ```
+
+  Tools: `get_overview`, `list_tasks`, `create_task`, `update_task_status`, `ingest_document`, `generate_kpi_drafts`, `list_drafts`, `approve_draft`.
+- **Agent endpoint (A2A/ACP-style)** — `GET /.well-known/agent.json` publishes an agent card; `POST /api/agent` accepts JSON-RPC `tasks/send` with skills: workspace overview, create task, draft KPIs from text, list drafts.
+- **Exports** — approved KPIs CSV plus the in-app CSV exports for tasks, controls, shipments, safety actions and summary.
+
+## Docker
+
+```bash
+docker build -t bharat-workplace-engine .
+docker run -p 8080:8080 -v bwe-data:/data bharat-workplace-engine
+```
+
+## Included dashboard interactions
+
+- Navigate Overview, Operations, Compliance, Logistics, Safety, Reports, KPI Engine, Desi Baithak and Workspace Settings.
+- Search, filter and update work items; add tasks, controls, shipments, safety actions and demo guilds.
+- Capture operational updates with local keyword suggestions (never AI-verified; review before treating as records).
+- Sidebar counts, KPIs, compliance readiness and workspace-health signals derive from live data.
+- Export CSVs; persist changes (server store in server mode, localStorage in demo mode); reset to the sample dataset.
 
 ## Important limitations and next steps
 
-This frontend does not include authentication, authorization, a server/database, Matrix/Rocket.Chat integration, n8n workflows, Ollama inference, federation, encryption, cryptographic evidence verification, audit-grade retention, or validated DPDP/POSH compliance. Do not enter real employee, sensitive personal, legal, health, incident or confidential business data. The prototype's sample scores and records are not operational measurements.
-
-A production system needs a reviewed threat model and privacy design, secure identity and role-based access, a backend with data retention/deletion controls, tested integrations, auditable human review of extracted metrics, and jurisdiction-specific legal/compliance review. Avoid using automated message-derived KPIs as the sole basis for individual performance decisions.
+This prototype implements its own sessions and store instead of integrating an identity provider; Matrix/Chatwoot connectors are read-only polling (no federation, no appservice); KPI drafting is assistive — automated message-derived KPIs must never be the sole basis for individual performance decisions; there is no encryption at rest, audit-grade retention or validated DPDP/POSH compliance. A production deployment needs a reviewed threat model, secure identity (SSO/2FA), TLS, rate limiting, backup/retention controls and jurisdiction-specific legal review.
 
 ## Project
 
