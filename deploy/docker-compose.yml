@@ -1,0 +1,59 @@
+services:
+  bwe:
+    build: .
+    image: bharat-workplace-engine:latest
+    container_name: bwe
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - bwe-data:/data
+    environment:
+      # Core
+      BWE_HOST: 0.0.0.0
+      BWE_PORT: "8080"
+      BWE_DATA_DIR: /data
+      # BWE_ALLOW_REGISTRATION: "false"   # after the first admin account exists
+      # BWE_PUBLIC_URL: https://bwe.example.com
+      # LLM / drafting
+      # OLLAMA_URL: http://ollama:11434
+      # OLLAMA_MODEL: llama3.2
+      # LLM_BASE_URL: http://litellm:4000/v1
+      # LLM_API_KEY: sk-...
+      # LLM_MODEL: gpt-4o-mini
+      # DOCLING_URL: http://docling:5001
+      # SSO (OIDC) — redirect URI must be <BWE_PUBLIC_URL>/api/auth/oauth/callback
+      # OAUTH_ISSUER: https://idp.example.com
+      # OAUTH_CLIENT_ID: bwe
+      # OAUTH_CLIENT_SECRET: ...
+      # Connectors (all optional, read-only)
+      # MATRIX_HOMESERVER / MATRIX_ACCESS_TOKEN / MATRIX_ROOM_ID
+      # CHATWOOT_BASE_URL / CHATWOOT_API_TOKEN / CHATWOOT_ACCOUNT_ID
+      # MATTERMOST_URL / MATTERMOST_TOKEN / MATTERMOST_CHANNEL_ID
+      # SILVERBULLET_URL / SILVERBULLET_TOKEN
+      # BWE_RSS_FEEDS: https://example.com/feed.xml
+      # Autonomy
+      # BWE_AUTONOMY: "on"
+      # BWE_AUTONOMY_INTERVAL_MS: "900000"
+      # BWE_WEBHOOK_URL: http://n8n:5678/webhook/bwe
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/.well-known/agent.json"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # Optional local LLM sidecar — uncomment to draft with a local model
+  # ollama:
+  #   image: ollama/ollama:latest
+  #   volumes:
+  #     - ollama-models:/root/.ollama
+  #   restart: unless-stopped
+
+  # Optional document conversion sidecar
+  # docling:
+  #   image: quay.io/docling-project/docling-serve:latest
+  #   restart: unless-stopped
+
+volumes:
+  bwe-data:
+  # ollama-models:

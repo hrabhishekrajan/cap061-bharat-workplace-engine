@@ -1,0 +1,23 @@
+{
+  "name": "bharat-workplace-engine",
+  "version": "1.0.0",
+  "description": "Bharat Workplace Engine — bundled operations, ingestion and chat-to-KPI engine with backend, auth, connectors, MCP server and agent endpoint",
+  "main": "server/index.js",
+  "bin": {
+    "bwe-mcp": "server/mcp-server.js"
+  },
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node --test tests/*.test.js",
+    "mcp": "node server/mcp-server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "mammoth": "^1.8.0",
+    "pdf-parse": "^1.1.1",
+    "tesseract.js": "^7.0.0"
+  },
+  "license": "MIT"
+}
