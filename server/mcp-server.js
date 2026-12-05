@@ -5,6 +5,7 @@ const path = require('path');
 const { Store } = require('./store');
 const { generateDrafts, summarize } = require('./kpi-engine');
 const { extractText, detectKind } = require('./ingest');
+const memory = require('./memory');
 
 const dataDir = process.env.BWE_DATA_DIR || path.join(process.cwd(), 'data');
 const store = new Store(dataDir);
@@ -74,6 +75,24 @@ const TOOLS = [
     name: 'approve_draft',
     description: 'Approve a KPI draft so it becomes a tracked workspace KPI.',
     inputSchema: { type: 'object', properties: { draftId: { type: 'string' } }, required: ['draftId'], additionalProperties: false }
+  },
+  {
+    name: 'remember',
+    description: 'Store a durable workspace memory (fact, preference, decision or correction).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        content: { type: 'string' },
+        kind: { type: 'string', enum: ['fact', 'preference', 'decision', 'correction'] }
+      },
+      required: ['content'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'recall',
+    description: 'Retrieve the most relevant workspace memories for a query.',
+    inputSchema: { type: 'object', properties: { query: { type: 'string' }, limit: { type: 'number' } }, additionalProperties: false }
   }
 ];
 
@@ -160,6 +179,14 @@ function callTool(name, args) {
       });
       store.save();
       return { content: [{ type: 'text', text: `Draft ${d.id} approved as workspace KPI: ${d.name}` }] };
+    }
+    case 'remember': {
+      const { memory: item, confirmed } = memory.remember(store, { content: a.content, kind: a.kind, source: 'mcp' });
+      return { content: [{ type: 'text', text: `${confirmed ? 'Confirmed existing memory' : 'Stored new memory'} ${item.id} (${item.kind}): ${item.content}` }] };
+    }
+    case 'recall': {
+      const items = memory.recall(store, a.query || '', { limit: a.limit || 5 });
+      return { content: [{ type: 'text', text: items.map(x => `${x.id} [${x.kind}] ${x.content}`).join('\n') || 'No matching memories.' }] };
     }
     default:
       throw new Error(`Unknown tool: ${name}`);

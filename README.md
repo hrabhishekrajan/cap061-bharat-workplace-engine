@@ -1,6 +1,6 @@
 # Bharat Workplace Engine — CAP-061
 
-A bundled, self-hostable, autonomously operating operations workspace: dashboard, real Node.js backend with authentication, source ingestion (PDF, Word, images via OCR, markdown notes from Obsidian/Joplin/Logseq/MarkText, CSV, WhatsApp chat exports), a chat-to-KPI drafting engine (local Ollama model or built-in heuristic extractor, always human-reviewed), Matrix + Chatwoot connectors, an approval-gated autonomy loop with n8n-compatible webhooks, an MCP server, and agents over both the Agent Client Protocol (ACP, used by editors like Zed) and an A2A-style JSON-RPC endpoint. Built on FOSS — see [docs/OPEN-SOURCE-NOTICES.md](docs/OPEN-SOURCE-NOTICES.md).
+A bundled, self-hostable, autonomously operating operations workspace: dashboard, real Node.js backend with authentication, source ingestion (PDF, Word, images via OCR, markdown notes from Obsidian/Joplin/Logseq/MarkText, CSV, WhatsApp chat exports), a chat-to-KPI drafting engine (local Ollama, any OpenAI-compatible LLM, or built-in heuristic extractor, always human-reviewed), Matrix + Chatwoot + Mattermost + SilverBullet + RSS connectors, layered working memory with guardrails, optional Docling document conversion, generic OIDC single sign-on and an approval-gated autonomy loop with n8n-compatible webhooks, an MCP server, and agents over both the Agent Client Protocol (ACP, used by editors like Zed) and an A2A-style JSON-RPC endpoint. Built on FOSS — see [docs/OPEN-SOURCE-NOTICES.md](docs/OPEN-SOURCE-NOTICES.md) and the feasibility-gated integration matrix in [docs/FOSS-FEASIBILITY.md](docs/FOSS-FEASIBILITY.md).
 
 > **Prototype status:** Production-grade features (TLS, rate limiting, audit-grade retention, RBAC granularity) are still on the roadmap — see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#security-posture-prototype). Do not enter real employee, incident, health or confidential business data until a threat model and privacy design have been reviewed.
 
@@ -30,6 +30,13 @@ The dashboard still works standalone: opening `index.html` directly runs the ori
 | `OLLAMA_URL` / `OLLAMA_MODEL` | unset / `llama3.2` | Local LLM drafting (e.g. `http://127.0.0.1:11434`); heuristic fallback otherwise |
 | `MATRIX_HOMESERVER` / `MATRIX_ACCESS_TOKEN` / `MATRIX_ROOM_ID` | unset | Matrix `/sync` polling → chat documents + activity feed |
 | `CHATWOOT_BASE_URL` / `CHATWOOT_API_TOKEN` / `CHATWOOT_ACCOUNT_ID` | unset | Chatwoot conversation pull |
+| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | unset | Any OpenAI-compatible endpoint (LiteLLM proxy, llamafile, New-API, vLLM…). Used for KPI drafting when Ollama is not configured |
+| `DOCLING_URL` | unset | Docling Serve base URL; used to convert formats the built-in extractors can't read (PPTX, XLSX, scanned layouts) |
+| `MATTERMOST_URL` / `MATTERMOST_TOKEN` / `MATTERMOST_CHANNEL_ID` | unset | Mattermost REST v4 posts polling (bot/personal access token) |
+| `SILVERBULLET_URL` / `SILVERBULLET_TOKEN` | unset | SilverBullet markdown space sync (`/index.json` + raw pages) |
+| `BWE_RSS_FEEDS` | unset | Comma-separated RSS/Atom feed URLs (news, blogs, Substack, press) pulled into documents |
+| `OAUTH_ISSUER` / `OAUTH_CLIENT_ID` / `OAUTH_CLIENT_SECRET` | unset | Generic OIDC single sign-on (discovery via issuer; or set `OAUTH_AUTH_URL` / `OAUTH_TOKEN_URL` / `OAUTH_USERINFO_URL` explicitly). Works with Google, Microsoft, LinkedIn, Keycloak, Authentik… |
+| `OAUTH_SCOPES` / `OAUTH_LABEL` | `openid email profile` / `OIDC` | SSO scopes and login-button label |
 | `BWE_CONNECTOR_INTERVAL_MS` | `60000` | Connector poll interval |
 | `BWE_AUTONOMY` | `on` | Autonomous loop (connector pulls, auto-drafting, attention scans) — publishing stays human-approved |
 | `BWE_AUTONOMY_INTERVAL_MS` | `900000` | Autonomy cycle interval (default 15 min) |
@@ -54,10 +61,14 @@ npm start
   { "mcpServers": { "bharat-workplace": { "command": "node", "args": ["/path/to/server/mcp-server.js"] } } }
   ```
 
-  Tools: `get_overview`, `list_tasks`, `create_task`, `update_task_status`, `ingest_document`, `generate_kpi_drafts`, `list_drafts`, `approve_draft`.
+  Tools: `get_overview`, `list_tasks`, `create_task`, `update_task_status`, `ingest_document`, `generate_kpi_drafts`, `list_drafts`, `approve_draft`, `remember`, `recall`.
 - **Agent Client Protocol (ACP) agent** — `node server/acp-agent.js` speaks ACP v1 over stdio (`initialize`, `session/new`, `session/prompt` with streamed updates), so ACP clients such as Zed can drive the engine from an editor.
 - **Agent endpoint (A2A-style)** — `GET /.well-known/agent.json` publishes an agent card; `POST /api/agent` accepts JSON-RPC `tasks/send` with skills: workspace overview, create task, draft KPIs from text, list drafts.
 - **Autonomous operation** — a background loop (`BWE_AUTONOMY`, on by default) runs connector pulls, auto-generates KPI drafts for new sources, and posts attention briefs (overdue tasks, drafts awaiting review, delayed shipments). Nod-style consent: autonomous output is limited to drafts, feed entries and webhook events — KPI publishing always requires human approval. `GET /api/autonomy` shows loop state; `POST /api/autonomy/run` triggers a cycle.
+- **Working memory** — durable facts, preferences, decisions and corrections with duplicate confirmation and correction supersede (`/api/memory`). The agent recalls relevant memories when drafting KPIs and captures `remember: …` instructions; rejected drafts are remembered as corrections. Exposed in the KPI Engine view, the agent, and MCP (`remember`/`recall`).
+- **Guardrails** — every ingested source is scanned for PII (masked with `[REDACTED]`), prompt-injection patterns (quarantined) and abuse (flagged); findings are stored on the document and surfaced in the compliance feed.
+- **URL ingestion** — `POST /api/ingest/url` pulls any http(s) page, JSON API (e.g. Reddit `.json`) or presigned S3 object into the engine; private/internal addresses are refused.
+- **Single sign-on** — generic OIDC authorization-code flow with state validation (`/api/auth/oauth/login` → callback); accounts are linked by verified email and the login gate shows a one-click button when configured.
 - **Exports** — approved KPIs CSV plus the in-app CSV exports for tasks, controls, shipments, safety actions and summary.
 
 ## Docker

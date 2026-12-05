@@ -10,6 +10,8 @@ const engine = require('./kpi-engine');
 const connectors = require('./connectors');
 const agent = require('./agent');
 const autonomy = require('./autonomy');
+const memory = require('./memory');
+const guardrails = require('./guardrails');
 
 const ROOT = path.join(__dirname, '..');
 const MAX_BODY = 30 * 1024 * 1024;
@@ -81,8 +83,14 @@ function toCsv(rows) {
   return '\ufeff' + rows.map(r => r.map(csvEscape).join(',')).join('\n');
 }
 
-function ollamaCfg(cfg) {
-  return cfg.ollamaUrl ? { url: cfg.ollamaUrl, model: cfg.ollamaModel, timeoutMs: 60000 } : null;
+function engineCfg(cfg) {
+  const out = { timeoutMs: 60000 };
+  if (cfg.ollamaUrl) {
+    out.url = cfg.ollamaUrl;
+    out.model = cfg.ollamaModel;
+  }
+  if (cfg.llm && cfg.llm.baseUrl && cfg.llm.model) out.llm = cfg.llm;
+  return out;
 }
 
 function publicUser(u) {
@@ -110,7 +118,7 @@ async function handleApi(req, res, url, ctx) {
     }
     const out = await agent.handleAgentRpc(store, rpc, {
       generateDrafts: engine.generateDrafts,
-      ollamaCfg: () => ollamaCfg(cfg)
+      ollamaCfg: () => engineCfg(cfg)
     });
     if (out && out.result) store.save();
     return json(res, 200, out);
@@ -154,9 +162,53 @@ async function handleApi(req, res, url, ctx) {
     return json(res, 200, { ok: true }, { 'Set-Cookie': auth.clearCookie() });
   }
 
+  if (p === '/api/auth/oauth/config' && method === 'GET') {
+    return json(res, 200, { enabled: Boolean(cfg.oauth && cfg.oauth.enabled), label: cfg.oauth ? cfg.oauth.label : 'OIDC' });
+  }
+
+  if (p === '/api/auth/oauth/login' && method === 'GET') {
+    if (!cfg.oauth || !cfg.oauth.enabled) return json(res, 404, { error: 'OAuth login is not configured' });
+    try {
+      const oauth = await auth.discoverOAuth(cfg.oauth);
+      const redirectUri = `${cfg.publicUrl || `http://${req.headers.host}`}/api/auth/oauth/callback`;
+      const state = require('crypto').randomBytes(16).toString('hex');
+      store.data.meta.oauthStates = store.data.meta.oauthStates || {};
+      store.data.meta.oauthStates[state] = { redirectUri, createdAt: new Date().toISOString() };
+      for (const [k, v] of Object.entries(store.data.meta.oauthStates)) {
+        if (new Date(v.createdAt).getTime() < Date.now() - 10 * 60 * 1000) delete store.data.meta.oauthStates[k];
+      }
+      store.save();
+      res.writeHead(302, { Location: auth.oauthAuthorizeUrl(oauth, state, redirectUri) });
+      return res.end();
+    } catch (e) {
+      return json(res, 500, { error: e.message });
+    }
+  }
+
+  if (p === '/api/auth/oauth/callback' && method === 'GET') {
+    if (!cfg.oauth || !cfg.oauth.enabled) return json(res, 404, { error: 'OAuth login is not configured' });
+    const code = url.searchParams.get('code');
+    const state = url.searchParams.get('state');
+    const states = store.data.meta.oauthStates || {};
+    const pending = state && states[state];
+    if (!code || !pending) return json(res, 400, { error: 'Invalid or expired OAuth state' });
+    delete states[state];
+    try {
+      const oauth = await auth.discoverOAuth(cfg.oauth);
+      const tokens = await auth.oauthExchangeCode(oauth, code, pending.redirectUri);
+      const profile = await auth.oauthFetchUser(oauth, tokens.access_token);
+      const { user } = auth.getOrCreateOAuthUser(store, profile);
+      const sessionToken = auth.createSession(store, user);
+      res.writeHead(302, { Location: '/', 'Set-Cookie': auth.sessionCookie(sessionToken) });
+      return res.end();
+    } catch (e) {
+      return json(res, 401, { error: `OAuth sign-in failed: ${e.message}` });
+    }
+  }
+
   if (p === '/api/me' && method === 'GET') {
     if (!user) return json(res, 401, { error: 'Not signed in' });
-    return json(res, 200, { user: publicUser(user), server: { version: '1.0.0', connectors: connectors.status(cfg.connectors) } });
+    return json(res, 200, { user: publicUser(user), server: { version: '1.1.0', connectors: connectors.status(cfg.connectors), memory: memory.status(store) } });
   }
 
   if (!user) return json(res, 401, { error: 'Sign in required' });
@@ -188,24 +240,97 @@ async function handleApi(req, res, url, ctx) {
     const body = await readJson(req);
     const name = String(body.name || 'Untitled source').slice(0, 160);
     try {
-      const { text, bytes } = await ingest.extractText({ filename: body.name, mime: body.mime, base64: body.base64, text: body.text });
-      const kind = ingest.normalizeKind(body.kind) || ingest.detectKind(name, text);
+      let extracted;
+      try {
+        extracted = await ingest.extractText({ filename: body.name, mime: body.mime, base64: body.base64, text: body.text });
+      } catch (e) {
+        if (cfg.doclingUrl && body.base64) {
+          try {
+            extracted = await ingest.doclingConvert({ url: cfg.doclingUrl }, { filename: body.name, base64: body.base64, mime: body.mime });
+          } catch (e2) {
+            throw e;
+          }
+        } else {
+          throw e;
+        }
+      }
+      const { text, bytes } = extracted;
+      const scan = guardrails.scan(text);
+      const kind = ingest.normalizeKind(body.kind) || ingest.detectKind(name, scan.maskedText);
       const doc = {
         id: `doc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
         name,
         kind,
         source: body.source || 'upload',
         mime: body.mime || null,
-        textContent: text,
-        size: bytes || Buffer.byteLength(text),
+        textContent: scan.maskedText,
+        size: bytes || Buffer.byteLength(scan.maskedText),
+        guardrail: { severity: scan.severity, findings: scan.findings },
+        createdAt: new Date().toISOString()
+      };
+      store.data.documents.unshift(doc);
+      if (scan.severity !== 'clean') {
+        store.data.updates.unshift({
+          author: 'Guardrails', initials: 'GR',
+          text: `${guardrails.label(scan.severity)}: ${name} (${scan.findings.map(f => `${f.type} x${f.count}`).join(', ')})`,
+          time: new Date().toISOString().slice(0, 20),
+          channel: 'Compliance'
+        });
+      }
+      store.save();
+      return json(res, 201, { document: { id: doc.id, name: doc.name, kind: doc.kind, size: doc.size, guardrail: doc.guardrail, createdAt: doc.createdAt } });
+    } catch (e) {
+      return json(res, 400, { error: e.message });
+    }
+  }
+
+  if (p === '/api/ingest/url' && method === 'POST') {
+    const body = await readJson(req);
+    try {
+      const fetched = await ingest.fetchUrlText(body.url);
+      const scan = guardrails.scan(fetched.text);
+      const name = String(body.name || fetched.finalUrl).slice(0, 160);
+      const kind = ingest.normalizeKind(body.kind) || ingest.detectKind(name, scan.maskedText);
+      const doc = {
+        id: `doc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+        name,
+        kind,
+        source: 'url',
+        sourceUrl: fetched.finalUrl,
+        mime: fetched.mime,
+        textContent: scan.maskedText,
+        size: fetched.bytes,
+        guardrail: { severity: scan.severity, findings: scan.findings },
         createdAt: new Date().toISOString()
       };
       store.data.documents.unshift(doc);
       store.save();
-      return json(res, 201, { document: { id: doc.id, name: doc.name, kind: doc.kind, size: doc.size, createdAt: doc.createdAt } });
+      return json(res, 201, { document: { id: doc.id, name: doc.name, kind: doc.kind, size: doc.size, guardrail: doc.guardrail, createdAt: doc.createdAt } });
     } catch (e) {
       return json(res, 400, { error: e.message });
     }
+  }
+
+  if (p === '/api/memory' && method === 'GET') {
+    const q = url.searchParams.get('q') || '';
+    const items = q ? memory.recall(store, q, { limit: 10 }) : store.data.memories.filter(m => !m.supersededBy).slice(0, 50);
+    return json(res, 200, { memories: items, stats: memory.status(store) });
+  }
+
+  if (p === '/api/memory' && method === 'POST') {
+    const body = await readJson(req);
+    try {
+      const { memory: item, confirmed } = memory.remember(store, { content: body.content, kind: body.kind, source: 'ui' });
+      return json(res, confirmed ? 200 : 201, { memory: item, confirmed });
+    } catch (e) {
+      return json(res, 400, { error: e.message });
+    }
+  }
+
+  const memMatch = method === 'DELETE' ? p.match(/^\/api\/memory\/([\w-]+)$/) : null;
+  if (memMatch) {
+    const ok = memory.forget(store, memMatch[1]);
+    return ok ? json(res, 200, { ok: true }) : json(res, 404, { error: 'Memory not found' });
   }
 
   let m;
@@ -213,7 +338,7 @@ async function handleApi(req, res, url, ctx) {
   if ((m = p.match(/^\/api\/documents\/([\w-]+)\/drafts$/)) && method === 'POST') {
     const doc = store.data.documents.find(d => d.id === m[1]);
     if (!doc) return json(res, 404, { error: 'Document not found' });
-    const { drafts, engine: usedEngine } = await engine.generateDrafts(store, doc, ollamaCfg(cfg));
+    const { drafts, engine: usedEngine } = await engine.generateDrafts(store, doc, engineCfg(cfg));
     store.save();
     return json(res, 201, { drafts, engine: usedEngine });
   }
@@ -245,6 +370,13 @@ async function handleApi(req, res, url, ctx) {
     } else {
       d.status = 'rejected';
       d.reviewedAt = new Date().toISOString();
+      try {
+        memory.remember(store, {
+          content: `Rejected draft "${d.name}" from ${d.docName}; avoid similar non-measurable KPIs for this source.`,
+          kind: 'correction',
+          source: 'review'
+        });
+      } catch (e) { /* memory capture is best-effort */ }
     }
     store.save();
     return json(res, 200, { draft: d });
@@ -344,9 +476,16 @@ function configFromEnv(env) {
     allowRegistration: env.BWE_ALLOW_REGISTRATION !== 'false',
     ollamaUrl: env.OLLAMA_URL || '',
     ollamaModel: env.OLLAMA_MODEL || 'llama3.2',
+    llm: {
+      baseUrl: env.LLM_BASE_URL || '',
+      apiKey: env.LLM_API_KEY || '',
+      model: env.LLM_MODEL || ''
+    },
+    doclingUrl: env.DOCLING_URL || '',
     connectorIntervalMs: Number(env.BWE_CONNECTOR_INTERVAL_MS || 60000),
     publicUrl: env.BWE_PUBLIC_URL || '',
     connectors: connectors.configFromEnv(env),
+    oauth: auth.oauthConfigFromEnv(env),
     autonomy: autonomy.configFromEnv(env)
   };
 }
@@ -358,8 +497,11 @@ if (require.main === module) {
     console.log(`Bharat Workplace Engine listening on http://${cfg.host}:${cfg.port}`);
     console.log(`Data dir: ${cfg.dataDir}`);
     console.log(`Ollama: ${cfg.ollamaUrl ? cfg.ollamaUrl + ' (' + cfg.ollamaModel + ')' : 'not configured (heuristic extractor active)'}`);
+    console.log(`OpenAI-compatible LLM: ${cfg.llm.baseUrl ? cfg.llm.baseUrl + ' (' + (cfg.llm.model || 'unset model') + ')' : 'not configured'}`);
+    console.log(`Docling conversion: ${cfg.doclingUrl || 'not configured (built-in extractors only)'}`);
+    console.log(`OAuth SSO: ${cfg.oauth && cfg.oauth.enabled ? 'enabled (' + cfg.oauth.label + ')' : 'disabled (email + password)'}`);
     const cs = connectors.status(cfg.connectors);
-    console.log(`Connectors — matrix: ${cs.matrix.configured ? 'on' : 'off'}, chatwoot: ${cs.chatwoot.configured ? 'on' : 'off'}`);
+    console.log(`Connectors — matrix: ${cs.matrix.configured ? 'on' : 'off'}, chatwoot: ${cs.chatwoot.configured ? 'on' : 'off'}, mattermost: ${cs.mattermost.configured ? 'on' : 'off'}, silverbullet: ${cs.silverbullet.configured ? 'on' : 'off'}, rss: ${cs.rss.configured ? cs.rss.feeds + ' feeds' : 'off'}`);
     console.log(`Autonomy: ${cfg.autonomy.enabled ? 'on (every ' + Math.round(cfg.autonomy.intervalMs / 1000) + 's, approval-gated)' : 'off'}${cfg.autonomy.webhookUrl ? ' · webhook: ' + cfg.autonomy.webhookUrl : ''}`);
     server.startConnectors();
     if (cfg.autonomy.enabled) {

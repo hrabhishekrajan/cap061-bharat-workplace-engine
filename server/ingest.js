@@ -1,5 +1,6 @@
 'use strict';
 const path = require('path');
+const crypto = require('crypto');
 
 const KINDS = ['chat', 'jd', 'kpi-points', 'document'];
 
@@ -113,4 +114,78 @@ async function extractText({ filename, mime, base64, text }) {
   throw new Error(`Unsupported file type "${ext || 'unknown'}". Supported: .md .txt .csv .log .pdf .docx (and any text file)`);
 }
 
-module.exports = { KINDS, detectKind, normalizeKind, parseWhatsAppExport, parseBulletPoints, parseHeadings, stripMarkdown, extractText, looksLikeWhatsApp };
+async function doclingConvert(cfg, { filename, base64, mime }) {
+  if (!cfg || !cfg.url) throw new Error('Docling is not configured (set DOCLING_URL)');
+  const buf = Buffer.from(base64, 'base64');
+  const boundary = '----bwe' + crypto.randomBytes(8).toString('hex');
+  const safeName = String(filename || 'document.bin').replace(/["\r\n]/g, '_');
+  const head = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="files"; filename="${safeName}"\r\nContent-Type: ${mime || 'application/octet-stream'}\r\n\r\n`);
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
+  const res = await fetch(`${cfg.url.replace(/\/$/, '')}/v1/convert/file`, {
+    method: 'POST',
+    headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+    body: Buffer.concat([head, buf, tail]),
+    signal: AbortSignal.timeout ? AbortSignal.timeout(cfg.timeoutMs || 120000) : undefined
+  });
+  if (!res.ok) throw new Error(`Docling responded ${res.status}`);
+  const body = await res.json();
+  const text = (body.document && (body.document.md_content || body.document.text_content)) || '';
+  if (!text.trim()) throw new Error('Docling returned no text content');
+  return { text, bytes: buf.length, converter: 'docling' };
+}
+
+function isPrivateHost(host) {
+  const h = String(host || '').toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/:\d+$/, '');
+  if (!h) return true;
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.internal') || h.endsWith('.local')) return true;
+  const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m) {
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 169 && b === 254) return true;
+  }
+  return false;
+}
+
+function htmlToText(html) {
+  return String(html)
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<(br|p|div|li|h[1-6]|tr)[^>]*>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+async function fetchUrlText(rawUrl) {
+  let u;
+  try {
+    u = new URL(String(rawUrl));
+  } catch (e) {
+    throw new Error('Invalid URL');
+  }
+  if (!/^https?:$/.test(u.protocol)) throw new Error('Only http(s) URLs are supported');
+  if (isPrivateHost(u.hostname)) throw new Error('Refusing to fetch private/internal addresses');
+  const res = await fetch(u.toString(), {
+    headers: { 'User-Agent': 'BharatWorkplaceEngine/1.0 (+url ingest)' },
+    redirect: 'follow',
+    signal: AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined
+  });
+  if (!res.ok) throw new Error(`Fetch failed with ${res.status}`);
+  const type = res.headers.get('content-type') || 'text/plain';
+  const raw = await res.text();
+  const text = type.includes('json') ? JSON.stringify(JSON.parse(raw), null, 2) : /html/i.test(type) ? htmlToText(raw) : raw;
+  return { text, mime: type, finalUrl: res.url || u.toString(), bytes: Buffer.byteLength(text) };
+}
+
+module.exports = { KINDS, detectKind, normalizeKind, parseWhatsAppExport, parseBulletPoints, parseHeadings, stripMarkdown, extractText, looksLikeWhatsApp, doclingConvert, isPrivateHost, htmlToText, fetchUrlText };

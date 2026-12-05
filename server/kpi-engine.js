@@ -1,5 +1,6 @@
 'use strict';
 const { parseWhatsAppExport, parseBulletPoints, parseHeadings, stripMarkdown } = require('./ingest');
+const llm = require('./llm');
 
 function id(prefix) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -173,6 +174,31 @@ async function ollamaDrafts(store, doc, text, cfg) {
   }
 }
 
+async function openAiDrafts(store, doc, text, cfg) {
+  const content = await llm.chatComplete(cfg, [
+    { role: 'system', content: OLLAMA_PROMPT },
+    { role: 'user', content: String(text).slice(0, 6000) }
+  ], { timeoutMs: cfg.timeoutMs || 60000 });
+  const parsed = llm.extractJson(content);
+  const items = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.kpis) ? parsed.kpis : null);
+  if (!items || !items.length) throw new Error('LLM returned no KPIs');
+  return items.slice(0, 10).map(item => ({
+    id: id('draft'),
+    documentId: doc.id,
+    docName: doc.name,
+    docKind: doc.kind,
+    source: doc.source || 'upload',
+    status: 'draft',
+    engine: `llm:${cfg.model}`,
+    createdAt: new Date().toISOString(),
+    name: String(item.name || 'Untitled KPI').slice(0, 140),
+    description: String(item.description || '').slice(0, 300),
+    target: item.target != null ? String(item.target) : '',
+    unit: String(item.unit || '').slice(0, 30),
+    evidence: ''
+  }));
+}
+
 async function generateDrafts(store, doc, cfg) {
   const text = doc.textContent || '';
   if (cfg && cfg.url) {
@@ -183,6 +209,16 @@ async function generateDrafts(store, doc, cfg) {
     } catch (e) {
       store.data.meta = store.data.meta || {};
       store.data.meta.lastEngineError = `Ollama fallback: ${e.message}`;
+    }
+  }
+  if (cfg && cfg.llm && cfg.llm.baseUrl && cfg.llm.model) {
+    try {
+      const drafts = await openAiDrafts(store, doc, text, cfg.llm);
+      store.data.drafts.unshift(...drafts);
+      return { drafts, engine: `llm:${cfg.llm.model}` };
+    } catch (e) {
+      store.data.meta = store.data.meta || {};
+      store.data.meta.lastEngineError = `LLM fallback: ${e.message}`;
     }
   }
   const drafts = heuristicDrafts(store, doc, text);

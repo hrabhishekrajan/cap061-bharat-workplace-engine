@@ -1,5 +1,6 @@
 'use strict';
 const { summarize } = require('./kpi-engine');
+const memory = require('./memory');
 
 function agentCard(cfg) {
   return {
@@ -27,21 +28,31 @@ function textPart(text) {
 async function handleInstruction(store, text, deps) {
   const lower = text.toLowerCase();
   if (!text) {
-    return 'Send an instruction such as: "overview", "create task: <title>", "draft kpis: <paste text>" or "list drafts".';
+    return 'Send an instruction such as: "overview", "create task: <title>", "draft kpis: <paste text>", "remember: <fact>" or "list drafts".';
+  }
+  const remembered = memory.captureFromText(store, text, 'agent');
+  if (remembered.length && /^remember/i.test(lower.trim())) {
+    store.save();
+    return `Remembered ${remembered.length} item(s): ${remembered.map(m => m.content).join(' | ')}`;
   }
   if (/^overview|status|summary|kpi summary/.test(lower)) {
     const s = summarize(store);
-    return `Tasks: ${s.tasks.completed}/${s.tasks.total} completed (${s.tasks.completionRate}%). Compliance: ${s.compliance.total} controls, ${s.compliance.inReview} in review, avg coverage ${s.compliance.avgCoverage}%. Logistics: ${s.logistics.inTransit} in transit, ${s.logistics.delayed} delayed. Safety: ${s.safety.open} open actions. Engine: ${s.engine.documents} documents, ${s.engine.pendingDrafts} pending drafts, ${s.engine.approvedKpis} approved KPIs.`;
+    const memories = memory.recall(store, text, { limit: 3 });
+    return `Tasks: ${s.tasks.completed}/${s.tasks.total} completed (${s.tasks.completionRate}%). Compliance: ${s.compliance.total} controls, ${s.compliance.inReview} in review, avg coverage ${s.compliance.avgCoverage}%. Logistics: ${s.logistics.inTransit} in transit, ${s.logistics.delayed} delayed. Safety: ${s.safety.open} open actions. Engine: ${s.engine.documents} documents, ${s.engine.pendingDrafts} pending drafts, ${s.engine.approvedKpis} approved KPIs.${memories.length ? `\nWorking memory: ${memories.map(m => m.content).join(' | ')}` : ''}`;
   }
   if (/^draft kpis?:|^ingest:/.test(lower)) {
     const content = text.replace(/^draft kpis?:|^ingest:/i, '').trim();
+    const memories = memory.recall(store, content, { limit: 3 });
+    const withContext = memories.length
+      ? `${content}\n\nWorkspace context (reviewer preferences and prior corrections):\n${memories.map(m => `- ${m.content}`).join('\n')}`
+      : content;
     const doc = {
       id: `doc-${Date.now().toString(36)}`,
       name: 'Agent submission ' + new Date().toISOString().slice(0, 16),
       kind: /job description|responsibilit|requirement/i.test(content) ? 'jd' : 'kpi-points',
       source: 'agent',
-      textContent: content,
-      size: content.length,
+      textContent: withContext,
+      size: withContext.length,
       createdAt: new Date().toISOString()
     };
     store.data.documents.unshift(doc);
@@ -72,7 +83,7 @@ async function handleInstruction(store, text, deps) {
     store.save();
     return `Created task #${t.id}: ${t.name}`;
   }
-  return 'Unknown instruction. Try: overview | create task: <title> | draft kpis: <text> | list drafts';
+  return 'Unknown instruction. Try: overview | create task: <title> | draft kpis: <text> | remember: <fact> | list drafts';
 }
 
 async function handleAgentRpc(store, rpc, deps) {

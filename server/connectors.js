@@ -24,9 +24,17 @@ function ensureChatDocument(store, key, name, source) {
   return doc;
 }
 
+const SOURCE_LABELS = {
+  matrix: 'Matrix',
+  chatwoot: 'Chatwoot',
+  mattermost: 'Mattermost',
+  rss: 'RSS'
+};
+
 function appendMessages(store, doc, messages) {
   let added = 0;
   const existing = doc.textContent;
+  const label = SOURCE_LABELS[doc.source] || String(doc.source || 'Connector').replace(/^\w/, c => c.toUpperCase());
   for (const m of messages) {
     const line = `${m.datetime || ''} - ${m.sender}: ${String(m.text).replace(/\n/g, ' ')}`;
     if (!existing.includes(line)) {
@@ -34,11 +42,11 @@ function appendMessages(store, doc, messages) {
       added++;
     }
     store.data.updates.unshift({
-      author: m.sender || (doc.source === 'matrix' ? 'Matrix' : 'Chatwoot'),
+      author: m.sender || label,
       initials: String(m.sender || '??').split(/\s+/).map(w => w[0]).join('').slice(0, 2).toUpperCase(),
       text: String(m.text).slice(0, 220),
       time: (m.datetime || new Date().toISOString()).slice(0, 20),
-      channel: doc.source === 'matrix' ? 'Matrix' : 'Chatwoot'
+      channel: label
     });
   }
   doc.size = doc.textContent.length;
@@ -101,6 +109,139 @@ async function chatwootPull(store, cfg) {
   return { added };
 }
 
+async function mattermostPull(store, cfg) {
+  if (!cfg.baseUrl || !cfg.token || !cfg.channelId) return { skipped: true };
+  const base = cfg.baseUrl.replace(/\/$/, '');
+  const headers = { Authorization: `Bearer ${cfg.token}` };
+  const res = await fetch(`${base}/api/v4/channels/${encodeURIComponent(cfg.channelId)}/posts?per_page=50`, { headers });
+  if (!res.ok) throw new Error(`Mattermost pull failed: ${res.status}`);
+  const body = await res.json();
+  const posts = body.posts || {};
+  const order = body.order || [];
+  store.data.connectorState.mattermostUsers = store.data.connectorState.mattermostUsers || {};
+  const userNames = store.data.connectorState.mattermostUsers;
+  const messages = [];
+  for (const postId of order.slice().reverse()) {
+    const post = posts[postId];
+    if (!post || (post.type && post.type !== '')) continue;
+    const text = typeof post.message === 'string' ? post.message.trim() : '';
+    if (!text) continue;
+    let sender = userNames[post.user_id];
+    if (!sender) {
+      try {
+        const uRes = await fetch(`${base}/api/v4/users/${encodeURIComponent(post.user_id)}`, { headers });
+        if (uRes.ok) {
+          const u = await uRes.json();
+          sender = u.first_name || u.nickname || u.username || `user-${post.user_id.slice(0, 6)}`;
+        }
+      } catch (e) { /* keep fallback */ }
+      sender = sender || `user-${post.user_id.slice(0, 6)}`;
+      userNames[post.user_id] = sender;
+    }
+    messages.push({
+      sender,
+      datetime: post.create_at ? new Date(post.create_at).toISOString() : new Date().toISOString(),
+      text
+    });
+  }
+  if (!messages.length) return { added: 0 };
+  const doc = ensureChatDocument(store, `mattermost-${cfg.channelId}`, `Mattermost channel ${cfg.channelId}`, 'mattermost');
+  const added = appendMessages(store, doc, messages);
+  store.save();
+  return { added };
+}
+
+async function silverbulletPull(store, cfg) {
+  if (!cfg.baseUrl) return { skipped: true };
+  const base = cfg.baseUrl.replace(/\/$/, '');
+  const headers = cfg.token ? { Authorization: `Bearer ${cfg.token}` } : {};
+  const res = await fetch(`${base}/index.json`, { headers });
+  if (!res.ok) throw new Error(`SilverBullet pull failed: ${res.status}`);
+  const pages = await res.json();
+  let updated = 0;
+  for (const page of pages.filter(p => String(p.name || '').endsWith('.md')).slice(0, 25)) {
+    const pageRes = await fetch(`${base}/${encodeURIComponent(page.name)}`, { headers });
+    if (!pageRes.ok) continue;
+    const text = await pageRes.text();
+    const key = `silverbullet-${page.name}`;
+    let doc = store.data.documents.find(d => d.docKey === key);
+    if (!doc) {
+      doc = {
+        id: `doc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+        docKey: key,
+        name: `SilverBullet: ${page.name.replace(/\.md$/, '')}`,
+        kind: 'document',
+        source: 'silverbullet',
+        mime: 'text/markdown',
+        textContent: '',
+        size: 0,
+        createdAt: new Date().toISOString()
+      };
+      store.data.documents.unshift(doc);
+    }
+    if (doc.textContent !== text) {
+      doc.textContent = text;
+      doc.size = text.length;
+      updated++;
+    }
+  }
+  if (updated) store.save();
+  return { updated };
+}
+
+function rssEntryField(item, tags) {
+  for (const tag of tags) {
+    const m = item.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i')) || item.match(new RegExp(`<${tag}[^>]*href="([^"]+)"`, 'i'));
+    if (m) return m[1].trim();
+  }
+  return '';
+}
+
+function stripXml(text) {
+  return String(text).replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/<[^>]+>/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/\s+/g, ' ').trim();
+}
+
+function parseRssFeed(xml) {
+  const entries = [];
+  const blocks = [...String(xml).matchAll(/<(?:item|entry)[\s\S]*?<\/(?:item|entry)>/gi)];
+  for (const b of blocks) {
+    const item = b[0];
+    const title = stripXml(rssEntryField(item, ['title']));
+    const link = stripXml(rssEntryField(item, ['link', 'guid']));
+    const date = stripXml(rssEntryField(item, ['pubDate', 'published', 'updated']));
+    const summary = stripXml(rssEntryField(item, ['description', 'summary', 'content'])).slice(0, 600);
+    if (title) entries.push({ title, link, date, summary });
+  }
+  return entries;
+}
+
+async function rssPull(store, cfg) {
+  const feeds = (cfg.feeds || []).filter(Boolean);
+  if (!feeds.length) return { skipped: true };
+  let added = 0;
+  for (const feedUrl of feeds.slice(0, 10)) {
+    const res = await fetch(feedUrl, { signal: AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined });
+    if (!res.ok) throw new Error(`RSS pull failed for ${feedUrl}: ${res.status}`);
+    const xml = await res.text();
+    const feedTitle = stripXml(rssEntryField(String(xml).split(/<item[\s>]|<entry[\s>]/i)[0], ['title'])) || feedUrl;
+    const entries = parseRssFeed(xml);
+    if (!entries.length) continue;
+    const doc = ensureChatDocument(store, `rss-${feedTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`, `RSS: ${feedTitle}`, 'rss');
+    const messages = entries.slice(0, 30).map(e => ({
+      sender: feedTitle,
+      datetime: e.date ? new Date(e.date).toISOString() : new Date().toISOString(),
+      text: `${e.title}${e.summary ? ` \u2014 ${e.summary}` : ''}${e.link ? ` (${e.link})` : ''}`
+    }));
+    added += appendMessages(store, doc, messages);
+  }
+  if (added) store.save();
+  return { added };
+}
+
+function parseFeedsEnv(value) {
+  return String(value || '').split(',').map(s => s.trim()).filter(Boolean);
+}
+
 function configFromEnv(env) {
   return {
     matrix: {
@@ -112,6 +253,18 @@ function configFromEnv(env) {
       baseUrl: env.CHATWOOT_BASE_URL || '',
       apiToken: env.CHATWOOT_API_TOKEN || '',
       accountId: env.CHATWOOT_ACCOUNT_ID || ''
+    },
+    mattermost: {
+      baseUrl: env.MATTERMOST_URL || '',
+      token: env.MATTERMOST_TOKEN || '',
+      channelId: env.MATTERMOST_CHANNEL_ID || ''
+    },
+    silverbullet: {
+      baseUrl: env.SILVERBULLET_URL || '',
+      token: env.SILVERBULLET_TOKEN || ''
+    },
+    rss: {
+      feeds: parseFeedsEnv(env.BWE_RSS_FEEDS)
     }
   };
 }
@@ -125,13 +278,29 @@ function status(cfg) {
     chatwoot: {
       configured: Boolean(cfg.chatwoot.baseUrl && cfg.chatwoot.apiToken && cfg.chatwoot.accountId),
       baseUrl: cfg.chatwoot.baseUrl || null
+    },
+    mattermost: {
+      configured: Boolean(cfg.mattermost.baseUrl && cfg.mattermost.token && cfg.mattermost.channelId),
+      baseUrl: cfg.mattermost.baseUrl || null
+    },
+    silverbullet: {
+      configured: Boolean(cfg.silverbullet.baseUrl),
+      baseUrl: cfg.silverbullet.baseUrl || null
+    },
+    rss: {
+      configured: cfg.rss.feeds.length > 0,
+      feeds: cfg.rss.feeds.length
     }
   };
 }
 
 async function pullAll(store, cfg) {
   const results = {};
-  for (const [name, fn] of [['matrix', matrixSync], ['chatwoot', chatwootPull]]) {
+  const sources = [
+    ['matrix', matrixSync], ['chatwoot', chatwootPull],
+    ['mattermost', mattermostPull], ['silverbullet', silverbulletPull], ['rss', rssPull]
+  ];
+  for (const [name, fn] of sources) {
     try {
       results[name] = await fn(store, cfg[name]);
     } catch (e) {
@@ -141,4 +310,4 @@ async function pullAll(store, cfg) {
   return results;
 }
 
-module.exports = { matrixSync, chatwootPull, configFromEnv, status, pullAll, ensureChatDocument, appendMessages };
+module.exports = { matrixSync, chatwootPull, mattermostPull, silverbulletPull, rssPull, parseRssFeed, configFromEnv, status, pullAll, ensureChatDocument, appendMessages };
